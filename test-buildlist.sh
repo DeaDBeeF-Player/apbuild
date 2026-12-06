@@ -8,7 +8,12 @@
 # line only in the baseline is classified:
 #   - the symbol is in the new header with another version: "version differs"
 #     (informational);
-#   - the symbol is not in the new header: LOST (failure);
+#   - the symbol is not in the new header and the `allsym` file written by
+#     buildlist.py shows no version newer than the cutoff (2.17) for it: it was
+#     only in the baseline by accident of the old substring grep, "dropped
+#     accidental pin" (informational);
+#   - the symbol is not in the new header and has a newer version in allsym (or
+#     is not in allsym, or allsym is missing): LOST (failure);
 #   - expected exceptions: dl_iterate_phdr (deliberately dropped) and fcntl64
 #     (checked separately: exactly one line, equal to the hardcoded one).
 # Lines only in the new header are reported as information.  Further checks on
@@ -99,7 +104,32 @@ FCNTL64 = {
 }
 PREFIX = '__asm__(".symver'
 EXCEPTIONS = ("dl_iterate_phdr", "fcntl64")
+CUTOFF = (2, 17)
 ENC = "latin-1"
+
+
+def newer_symbols(path):
+    """Symbols of the allsym file (`VERSION  SYMBOL` lines) that have a version
+    newer than the cutoff, and all symbols in it; None if there is no file."""
+    if not os.path.isfile(path):
+        return None
+    newer, seen = set(), set()
+    with open(path, encoding=ENC, newline="") as f:
+        for line in f.read().split("\n"):
+            version, _, symbol = line.partition("  ")
+            if not symbol:
+                continue
+            seen.add(symbol)
+            parts = version.split(".")
+            if not all(p.isdigit() and p.isascii() for p in parts):
+                newer.add(symbol)
+                continue
+            key = [int(p) for p in parts]
+            while len(key) > 1 and key[-1] == 0:
+                key.pop()
+            if tuple(key) > CUTOFF:
+                newer.add(symbol)
+    return newer, seen
 
 
 def symver_lines(path):
@@ -152,13 +182,18 @@ for line in new:
     name, _ = parse(line)
     new_syms.setdefault(name, []).append(line)
 
-differs, lost, excepted = [], [], []
+allsym = newer_symbols(os.path.join(os.path.dirname(os.environ["NEWHDR"]), "allsym"))
+newer, seen = allsym if allsym else (set(), set())
+
+differs, lost, dropped, excepted = [], [], [], []
 for line in only_base:
     name, _ = parse(line)
     if name in EXCEPTIONS:
         excepted.append(line)
     elif name in new_syms:
         differs.append(line)
+    elif name in seen and name not in newer:
+        dropped.append(line)
     else:
         lost.append(line)
 
@@ -198,6 +233,10 @@ if differs:
         print("    %s -> %s" % (line, " | ".join(new_syms[parse(line)[0]])))
     if len(differs) > 10:
         print("    ... and %d more" % (len(differs) - 10))
+if dropped:
+    print("INFO: dropped accidental pin (%d), no version newer than 2.17 exists:"
+          % len(dropped))
+    show(dropped)
 if only_new:
     print("INFO: only in the new header (%d):" % len(only_new))
     show(only_new)
@@ -209,6 +248,7 @@ print("  new lines:       %d" % len(new))
 print("  identical lines: %d" % identical)
 print("  version differs: %d" % len(differs))
 print("  lost:            %d" % len(lost))
+print("  dropped accidental pins: %d" % len(dropped))
 print("  only-new:        %d" % len(only_new))
 print("  duplicates:      %d" % len(duplicates))
 print("  (expected exceptions only in baseline: %d)" % len(excepted))

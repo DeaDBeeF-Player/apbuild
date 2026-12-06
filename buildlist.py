@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
 """Build a header that pins GLIBC symbols to old symbol versions.
 
-The rule, for every symbol S that `objdump -T` reports with a GLIBC version
-in the libraries of the scan paths (GLIBC_PRIVATE excluded):
+The rule: a symbol S that `objdump -T` reports with a GLIBC version in the
+libraries of the scan paths (GLIBC_PRIVATE excluded) is pinned ONLY if it has
+at least one version newer than 2.<cutoff> (a version that is not <= the
+cutoff; an unparseable version counts as newer).  For such a symbol:
 
-- if S has versions <= 2.<cutoff>: pin S to the highest of them
+- if S also has versions <= the cutoff: pin S to the highest of them
   (`__asm__(".symver S,S@GLIBC_V");`);
 - otherwise (S only has newer versions): pin S to GLIBC_DONT_USE_THIS_SYMBOL
-  so that linking against it fails;
-- dl_iterate_phdr is left out (it is weak), and fcntl64 is replaced by a
-  hardcoded alias per architecture, emitted exactly once.
+  so that linking against it fails.
+
+A symbol without a newer version (e.g. only 2.17, or 2.2.5 and 2.17) is not
+pinned and gets no line: pinning it would add a version requirement to
+libraries that are linked without the libc that defines it.
+dl_iterate_phdr is left out (it is weak), and fcntl64 is replaced by a
+hardcoded alias per architecture, emitted exactly once.
 
 The header has one line per symbol, ordered by symbol name (bytewise).
 
@@ -137,23 +143,25 @@ def is_acceptable(version, cutoff_key):
 
 
 def choose(entries, cutoff):
-    """Per symbol: the highest acceptable version (<= cutoff), or None.
+    """For every symbol with a version newer than the cutoff: the highest
+    version <= cutoff, or None if it has none.  Other symbols are not in the
+    result (they are not pinned).
 
     Entries without a symbol are ignored.  Ties between versions with the
     same key (2.17 / 2.17.0) are broken by the text, for determinism.
     """
     cutoff_key = version_key(cutoff)
-    chosen = {}
+    best = {}
+    has_newer = set()
     for version, symbol in entries:
         if symbol == "":
             continue
-        best = chosen.get(symbol)
         if not is_acceptable(version, cutoff_key):
-            chosen.setdefault(symbol, None)
-            continue
-        if best is None or (version_key(version), version) > (version_key(best), best):
-            chosen[symbol] = version
-    return chosen
+            has_newer.add(symbol)
+        elif symbol not in best or ((version_key(version), version)
+                                    > (version_key(best[symbol]), best[symbol])):
+            best[symbol] = version
+    return {symbol: best.get(symbol) for symbol in has_newer}
 
 
 def asm_line(symbol, version):
@@ -185,11 +193,14 @@ def render_log(entries, chosen, cutoff, fcntl64_asm):
                        % (number, version))
             continue
         target = "allsym:%d %s@GLIBC_%s" % (number, symbol, version)
-        best = chosen[symbol]
+        best = chosen.get(symbol)
         if symbol == FCNTL64:
             status, reason = "REJECTED", "fcntl64 replaced by hardcoded alias"
         elif symbol == WEAK_SYMBOL:
             status, reason = "REJECTED", "dl_iterate_phdr is weak, excluded"
+        elif symbol not in chosen:
+            status, reason = "REJECTED", (
+                "no newer version exists (cutoff GLIBC_%s), not pinned" % cutoff)
         elif best is None:
             status, reason = "REJECTED", (
                 "newer than GLIBC_%s and no acceptable version, mapped to GLIBC_%s"
