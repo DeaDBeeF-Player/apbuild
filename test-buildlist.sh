@@ -1,98 +1,123 @@
 #!/bin/bash
 #
-# Validate buildlist.py against buildlist.sh.
+# Regression test for buildlist.py.
 #
-# Runs both scripts in fresh, separate working directories and checks that
-# they exit 0 and produce identical output files (syms.log, the generated
-# apsymbols.h.<arch>, stdout.txt, stderr.txt, ...).
+# Runs buildlist.py in a fresh temporary directory and compares EVERY output
+# file (syms, syms.log, allsym, apsymbols.h.<arch>, stdout.txt, stderr.txt,
+# ...) with the file of the same name in a saved reference directory.
 #
-# Usage: ./test-buildlist.sh [REFERENCE_DIR]
-#   KEEP=1 ./test-buildlist.sh     keep the temporary directory (path is printed)
+# Usage: ./test-buildlist.sh REFERENCE_DIR
+#   BUILDLIST_PY=<path>   script under test (default: buildlist.py next to
+#                         this script)
+#   KEEP=1                keep the temporary directory (its path is printed)
 #
-# REFERENCE_DIR (optional) is a directory holding the outputs of an earlier
-# run, to check that a new version of the scripts still produces the same
-# syms.log and apsymbols.h.<arch> (arch = uname -m).  To create a reference,
-# run the OLD buildlist.sh in an empty directory and keep that directory
-# (or run this script with KEEP=1 and use <kept dir>/sh).
+# Exit status: 0 = all files identical, 1 = run failed or a file differs,
+# 2 = usage error.
 #
-# NOTE: the outputs depend on the glibc of the machine/container they are
-# produced on, so a reference comparison is only meaningful when run in the
-# same container/image that created the reference.
+# Creating a reference: run buildlist.py in an empty directory (python3
+# buildlist.py > stdout.txt 2> stderr.txt) and keep that directory, or run
+# this script with KEEP=1 and keep the printed directory.  The "syms" file is
+# huge; instead of keeping it you may store only its hash, in `shasum -a 256`
+# format:  (cd DIR && sha256sum syms > syms.sha256 && rm syms)
+# The test then compares the hash of the new syms with syms.sha256.
 #
-# Must run on Linux (glibc), e.g. inside the build container.
+# WARNING: the outputs depend on the glibc of the machine/container they are
+# produced on, so a reference only matches when this test runs in the same
+# container image that created the reference.  Must run on Linux (glibc).
 
 set -u
+export PYTHONDONTWRITEBYTECODE=1
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ref="${1:-}"
-arch="$(uname -m)"
+py="${BUILDLIST_PY:-$here/buildlist.py}"
 
-if [ -n "$ref" ] && [ ! -d "$ref" ]; then
-    echo "ERROR: REFERENCE_DIR '$ref' is not a directory" >&2
+if [ -z "$ref" ] || [ ! -d "$ref" ]; then
+    echo "usage: $0 REFERENCE_DIR" >&2
+    echo "  REFERENCE_DIR: directory with the saved outputs of an earlier buildlist.py run" >&2
+    echo "  env: BUILDLIST_PY=<script under test>  KEEP=1 (keep temp dir)" >&2
     exit 2
 fi
+if [ ! -f "$py" ]; then
+    echo "ERROR: script under test not found: $py" >&2
+    exit 2
+fi
+py="$(cd "$(dirname "$py")" && pwd)/$(basename "$py")"
+ref="$(cd "$ref" && pwd)"
 
-tmp="$(mktemp -d)"
+work="$(mktemp -d)"
 cleanup() {
     if [ "${KEEP:-}" = 1 ]; then
-        echo "Kept output directory: $tmp"
+        echo "kept: $work"
     else
-        rm -rf "$tmp"
+        rm -rf "$work"
     fi
 }
 trap cleanup EXIT
 
-mkdir "$tmp/sh" "$tmp/py"
+cd "$work" || exit 1
 
-# Don't leave __pycache__ in the source directory.
-export PYTHONDONTWRITEBYTECODE=1
+start=$SECONDS
+t0=$(date +%s%N 2>/dev/null || echo "")
+python3 "$py" > stdout.txt 2> stderr.txt
+rc=$?
+t1=$(date +%s%N 2>/dev/null || echo "")
+case "$t0$t1" in
+    *[!0-9]*|"") secs="$((SECONDS - start))" ;;
+    *) ms=$(( (t1 - t0) / 1000000 )); secs="$((ms / 1000)).$(( (ms % 1000) / 100 ))" ;;
+esac
+echo "buildlist.py: exit code $rc, ${secs}s"
+if [ "$rc" -ne 0 ]; then
+    echo "FAIL: buildlist.py exited with $rc; stderr tail:" >&2
+    tail -n 10 stderr.txt >&2
+    exit 1
+fi
 
-fail=0
+status=0
 
-run() {  # run <name> <dir> <command...>
-    local name="$1" dir="$2"
-    shift 2
-    local start end rc
-    start=$(date +%s.%N)
-    (cd "$dir" && "$@" >stdout.txt 2>stderr.txt)
-    rc=$?
-    end=$(date +%s.%N)
-    printf '%s: exit %d, %.2fs\n' "$name" "$rc" "$(echo "$end - $start" | bc -l 2>/dev/null || awk "BEGIN{print $end - $start}")"
-    if [ "$rc" -ne 0 ]; then
-        echo "FAIL: $name exited with status $rc; stderr:" >&2
-        head -20 "$dir/stderr.txt" >&2
-        fail=1
+for f in "$ref"/*; do
+    name="$(basename "$f")"
+    if [ "$name" = syms.sha256 ] && [ ! -e "$ref/syms" ]; then
+        continue
     fi
-}
-
-run buildlist.sh "$tmp/sh" bash "$here/buildlist.sh"
-run buildlist.py "$tmp/py" python3 "$here/buildlist.py"
-
-if [ "$fail" -ne 0 ]; then
-    exit 1
-fi
-
-if diff -rq "$tmp/sh" "$tmp/py"; then
-    echo "OK: buildlist.sh and buildlist.py outputs are identical"
-else
-    echo "DIFF: buildlist.sh and buildlist.py outputs differ (files listed above)"
-    exit 1
-fi
-
-if [ -n "$ref" ]; then
-    for f in syms.log "apsymbols.h.$arch"; do
-        if [ ! -f "$ref/$f" ]; then
-            echo "DIFF: $f missing in reference $ref"
-            fail=1
-        elif cmp -s "$tmp/sh/$f" "$ref/$f"; then
-            echo "OK: $f matches reference"
-        else
-            echo "DIFF: $f differs from reference"
-            diff "$ref/$f" "$tmp/sh/$f" | head -20
-            fail=1
+    if [ ! -f "$work/$name" ]; then
+        echo "DIFF: $name (missing in run)"
+        status=1
+    elif cmp -s "$f" "$work/$name"; then
+        echo "OK: $name"
+    else
+        echo "DIFF: $name"
+        cmp "$f" "$work/$name" 2>&1 | head -10
+        if grep -Iq . "$f" 2>/dev/null; then
+            diff "$f" "$work/$name" 2>&1 | head -10
         fi
-    done
-    [ "$fail" -eq 0 ] || exit 1
+        status=1
+    fi
+done
+
+if [ -f "$ref/syms.sha256" ] && [ ! -e "$ref/syms" ]; then
+    want="$(awk '{print $1; exit}' "$ref/syms.sha256")"
+    got="$(sha256sum "$work/syms" 2>/dev/null | awk '{print $1}')"
+    if [ -n "$got" ] && [ "$want" = "$got" ]; then
+        echo "OK: syms (sha256)"
+    else
+        echo "DIFF: syms (sha256) expected ${want:-?} got ${got:-<missing>}"
+        status=1
+    fi
 fi
 
+for f in "$work"/*; do
+    name="$(basename "$f")"
+    [ -e "$ref/$name" ] && continue
+    if [ "$name" = syms ] && [ -f "$ref/syms.sha256" ]; then
+        continue
+    fi
+    echo "NOTE: $name is in the run but not in the reference"
+done
+
+if [ "$status" -ne 0 ]; then
+    echo "FAILED: differences found"
+    exit 1
+fi
+echo "ALL OK"
 exit 0
