@@ -7,6 +7,7 @@ use warnings;
 use strict;
 use FindBin qw($RealBin);
 use File::Spec;
+use File::Glob ':bsd_glob';
 use lib $RealBin;
 use lib "$RealBin/../share/apbuild";
 use IPC::Open2;
@@ -82,7 +83,7 @@ if (!defined $appath) {
 	$appath =~ s/\/*$//g;
 	$appath =~ s/^(.*)\/.*?$/$1/;
 	$appath .= '/include/apbuild';
-	if (! -f "$appath/apsymbols.h.i686" && -f "$FindBin::Bin/apsymbols.h.i686") {
+	if (!(() = glob("$appath/apsymbols.h.*")) && (() = glob("$FindBin::Bin/apsymbols.h.*"))) {
 		$appath = $FindBin::Bin;
 	}
 }
