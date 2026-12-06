@@ -13,6 +13,7 @@ comparison equals the bytewise comparison of `sort` under LC_ALL=C.
 """
 
 import bisect
+import concurrent.futures
 import functools
 import os
 import platform
@@ -36,6 +37,8 @@ CONFIGS = {
         fcntl64_asm='__asm__(".symver fcntl64,fcntl@GLIBC_2.17");',
     ),
 }
+
+MAX_TOOL_WORKERS = 4
 
 SYMS_FILE = "syms"
 ALL_SYMBOLS_FILE = "allsym"
@@ -426,35 +429,72 @@ def bash_glob(pattern_dir):
     return [pattern_dir + "/" + n for n in names]
 
 
+def run_tool(command):
+    """Run a tool; return (stdout, stderr) bytes.  The exit status is ignored."""
+    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    return result.stdout, result.stderr
+
+
+def replay_stderr(data):
+    if data:
+        sys.stderr.flush()
+        sys.stderr.buffer.write(data)
+        sys.stderr.buffer.flush()
+
+
 def collect_symbols(scan_paths):
-    for library_path in scan_paths:
-        print("Processing " + library_path)
-        sys.stdout.flush()
+    # The tools run concurrently (readelf and objdump of every file are
+    # separate jobs), but the results are consumed strictly in file order:
+    # syms, allsym, the Processing/Skipped lines and the tools' stderr text
+    # (readelf's, then objdump's, per file) must come out exactly as if the
+    # files were processed one after the other.
+    # More than about 4 concurrent readelf runs got slower, not faster, when
+    # measured (aarch64 container, 10 cores: 1.6 s with 4 workers, 2.7 s with
+    # 6 or more; the many big mmapped libraries make the kernel the bottleneck).
+    workers = min(os.cpu_count() or 1, MAX_TOOL_WORKERS)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        jobs = {}
+        for library_path in scan_paths:
+            if os.path.isfile(library_path):
+                jobs[library_path] = (
+                    pool.submit(run_tool, ["readelf", "-s", "--wide", library_path]),
+                    pool.submit(run_tool, ["objdump", "-T", library_path]))
 
-        if not os.path.isfile(library_path):
-            print("Skipped " + library_path)
+        for library_path in scan_paths:
+            print("Processing " + library_path)
+            sys.stdout.flush()
+
+            if library_path not in jobs:
+                print("Skipped " + library_path)
+                continue
+            readelf_job, objdump_job = jobs.pop(library_path)   # free memory early
+
+            # readelf -s --wide FILE >>syms
+            readelf_out, readelf_err = readelf_job.result()
+            replay_stderr(readelf_err)
+            with open(SYMS_FILE, "ab") as f:
+                f.write(readelf_out)
+            del readelf_out
+
+            # objdump -T FILE | grep GLIBC_ | sed ... | grep -v PRIVATE | column -t
+            objdump_out, objdump_err = objdump_job.result()
+            replay_stderr(objdump_err)
+            write_lines(ALL_SYMBOLS_FILE, objdump_symbol_lines(objdump_out), "a")
+
+
+def objdump_symbol_lines(objdump_stdout):
+    """The `column -t` lines for the GLIBC_ symbols of an `objdump -T` output."""
+    compact = []
+    for line in split_lines(objdump_stdout.decode(ENC)):
+        if "GLIBC_" not in line:
             continue
-
-        # readelf -s --wide FILE >>syms
-        readelf = subprocess.run(["readelf", "-s", "--wide", library_path],
-                                 stdout=subprocess.PIPE)
-        with open(SYMS_FILE, "ab") as f:
-            f.write(readelf.stdout)
-
-        # objdump -T FILE | grep GLIBC_ | sed ... | grep -v PRIVATE | column -t
-        objdump = subprocess.run(["objdump", "-T", library_path],
-                                 stdout=subprocess.PIPE)
-        compact = []
-        for line in split_lines(objdump.stdout.decode(ENC)):
-            if "GLIBC_" not in line:
-                continue
-            # sed 's/\(.*\)GLIBC_//; s/)//'
-            line = line[line.rindex("GLIBC_") + len("GLIBC_"):]
-            line = line.replace(")", "", 1)
-            if "PRIVATE" in line:
-                continue
-            compact.append(line)
-        write_lines(ALL_SYMBOLS_FILE, column_t(compact), "a")
+        # sed 's/\(.*\)GLIBC_//; s/)//'
+        line = line[line.rindex("GLIBC_") + len("GLIBC_"):]
+        line = line.replace(")", "", 1)
+        if "PRIVATE" in line:
+            continue
+        compact.append(line)
+    return column_t(compact)
 
 
 def extract_newer_symbols(max_minor):
