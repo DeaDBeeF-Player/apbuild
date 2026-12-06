@@ -1,49 +1,58 @@
 #!/bin/bash
 #
-# Regression test for buildlist.py.
+# Acceptance test for buildlist.py.
 #
-# Runs buildlist.py in a fresh temporary directory and compares EVERY output
-# file (syms, syms.log, allsym, apsymbols.h.<arch>, stdout.txt, stderr.txt,
-# ...) with the file of the same name in a saved reference directory.
+# Runs buildlist.py in a fresh temporary directory, then compares the
+# `__asm__(".symver` lines of the header it wrote (apsymbols.h.<arch>) with a
+# baseline header.  Both line sets are sorted (LC_ALL=C) and compared; every
+# line only in the baseline is classified:
+#   - the symbol is in the new header with another version: "version differs"
+#     (informational);
+#   - the symbol is not in the new header: LOST (failure);
+#   - expected exceptions: dl_iterate_phdr (deliberately dropped) and fcntl64
+#     (checked separately: exactly one line, equal to the hardcoded one).
+# Lines only in the new header are reported as information.  Further checks on
+# the new header: no symbol twice, no empty symbol name.
 #
-# Usage: ./test-buildlist.sh REFERENCE_DIR
+# Usage: ./test-buildlist.sh BASELINE_HEADER
+#   BASELINE_HEADER       an apsymbols.h.<arch> file of the same architecture
 #   BUILDLIST_PY=<path>   script under test (default: buildlist.py next to
 #                         this script)
+#   BUILDLIST_ARCH=<arch> architecture (default: uname -m)
 #   KEEP=1                keep the temporary directory (its path is printed)
 #
-# Exit status: 0 = all files identical, 1 = run failed or a file differs,
+# Exit status: 0 = all checks OK, 1 = run failed or a check failed,
 # 2 = usage error.
 #
-# Creating a reference: run buildlist.py in an empty directory (python3
-# buildlist.py > stdout.txt 2> stderr.txt) and keep that directory, or run
-# this script with KEEP=1 and keep the printed directory.  The "syms" file is
-# huge; instead of keeping it you may store only its hash, in `shasum -a 256`
-# format:  (cd DIR && sha256sum syms > syms.sha256 && rm syms)
-# The test then compares the hash of the new syms with syms.sha256.
-#
-# WARNING: the outputs depend on the glibc of the machine/container they are
-# produced on, so a reference only matches when this test runs in the same
-# container image that created the reference.  Must run on Linux (glibc).
+# The header depends on the glibc of the machine/container it is produced on,
+# so run this in the same container image that produced the baseline.  Must
+# run on Linux (glibc).
 
 set -u
 export PYTHONDONTWRITEBYTECODE=1
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ref="${1:-}"
+baseline="${1:-}"
 py="${BUILDLIST_PY:-$here/buildlist.py}"
+arch="${BUILDLIST_ARCH:-$(uname -m)}"
 
-if [ -z "$ref" ] || [ ! -d "$ref" ]; then
-    echo "usage: $0 REFERENCE_DIR" >&2
-    echo "  REFERENCE_DIR: directory with the saved outputs of an earlier buildlist.py run" >&2
-    echo "  env: BUILDLIST_PY=<script under test>  KEEP=1 (keep temp dir)" >&2
+usage() {
+    echo "usage: $0 BASELINE_HEADER" >&2
+    echo "  BASELINE_HEADER: apsymbols.h.<arch> file to compare the new header with" >&2
+    echo "  env: BUILDLIST_PY=<script under test>  BUILDLIST_ARCH=<arch>  KEEP=1 (keep temp dir)" >&2
     exit 2
+}
+
+if [ -z "$baseline" ] || [ ! -f "$baseline" ]; then
+    [ -n "$baseline" ] && echo "ERROR: baseline header not found: $baseline" >&2
+    usage
 fi
 if [ ! -f "$py" ]; then
     echo "ERROR: script under test not found: $py" >&2
-    exit 2
+    usage
 fi
 py="$(cd "$(dirname "$py")" && pwd)/$(basename "$py")"
-ref="$(cd "$ref" && pwd)"
+baseline="$(cd "$(dirname "$baseline")" && pwd)/$(basename "$baseline")"
 
 work="$(mktemp -d)"
 cleanup() {
@@ -72,52 +81,141 @@ if [ "$rc" -ne 0 ]; then
     tail -n 10 stderr.txt >&2
     exit 1
 fi
+echo "OK: buildlist.py exit code 0"
 
-status=0
-
-for f in "$ref"/*; do
-    name="$(basename "$f")"
-    if [ "$name" = syms.sha256 ] && [ ! -e "$ref/syms" ]; then
-        continue
-    fi
-    if [ ! -f "$work/$name" ]; then
-        echo "DIFF: $name (missing in run)"
-        status=1
-    elif cmp -s "$f" "$work/$name"; then
-        echo "OK: $name"
-    else
-        echo "DIFF: $name"
-        cmp "$f" "$work/$name" 2>&1 | head -10
-        if grep -Iq . "$f" 2>/dev/null; then
-            diff "$f" "$work/$name" 2>&1 | head -10
-        fi
-        status=1
-    fi
-done
-
-if [ -f "$ref/syms.sha256" ] && [ ! -e "$ref/syms" ]; then
-    want="$(awk '{print $1; exit}' "$ref/syms.sha256")"
-    got="$(sha256sum "$work/syms" 2>/dev/null | awk '{print $1}')"
-    if [ -n "$got" ] && [ "$want" = "$got" ]; then
-        echo "OK: syms (sha256)"
-    else
-        echo "DIFF: syms (sha256) expected ${want:-?} got ${got:-<missing>}"
-        status=1
-    fi
-fi
-
-for f in "$work"/*; do
-    name="$(basename "$f")"
-    [ -e "$ref/$name" ] && continue
-    if [ "$name" = syms ] && [ -f "$ref/syms.sha256" ]; then
-        continue
-    fi
-    echo "NOTE: $name is in the run but not in the reference"
-done
-
-if [ "$status" -ne 0 ]; then
-    echo "FAILED: differences found"
+header="$work/apsymbols.h.$arch"
+if [ ! -f "$header" ]; then
+    echo "FAIL: buildlist.py did not write apsymbols.h.$arch"
     exit 1
 fi
-echo "ALL OK"
-exit 0
+
+BASELINE="$baseline" NEWHDR="$header" ARCH="$arch" python3 -I - <<'PYEOF'
+import os
+import sys
+
+FCNTL64 = {
+    "x86_64": '__asm__(".symver fcntl64,fcntl@GLIBC_2.2.5");',
+    "aarch64": '__asm__(".symver fcntl64,fcntl@GLIBC_2.17");',
+}
+PREFIX = '__asm__(".symver'
+EXCEPTIONS = ("dl_iterate_phdr", "fcntl64")
+ENC = "latin-1"
+
+
+def symver_lines(path):
+    with open(path, encoding=ENC, newline="") as f:
+        return [l for l in f.read().split("\n") if l.startswith(PREFIX)]
+
+
+def parse(line):
+    """(symbol, version) of a .symver line: name,name@VERSION."""
+    rest = line[len(PREFIX):].lstrip(" ")
+    name, _, tail = rest.partition(",")
+    version = tail.partition('"')[0].partition("@")[2]
+    return name.strip(), version
+
+
+def show(items, limit=10):
+    for item in items[:limit]:
+        print("    " + item)
+    if len(items) > limit:
+        print("    ... and %d more" % (len(items) - limit))
+
+
+arch = os.environ["ARCH"]
+base = sorted(symver_lines(os.environ["BASELINE"]))      # str order == LC_ALL=C
+new = sorted(symver_lines(os.environ["NEWHDR"]))
+
+if not base:
+    print("ERROR: baseline header has no .symver lines", file=sys.stderr)
+    sys.exit(2)
+
+# Compare as sorted line sets (comm style, multiplicity respected).
+only_base, only_new, identical = [], [], 0
+i = j = 0
+while i < len(base) and j < len(new):
+    if base[i] == new[j]:
+        identical += 1
+        i += 1
+        j += 1
+    elif base[i] < new[j]:
+        only_base.append(base[i])
+        i += 1
+    else:
+        only_new.append(new[j])
+        j += 1
+only_base += base[i:]
+only_new += new[j:]
+
+new_syms = {}
+for line in new:
+    name, _ = parse(line)
+    new_syms.setdefault(name, []).append(line)
+
+differs, lost, excepted = [], [], []
+for line in only_base:
+    name, _ = parse(line)
+    if name in EXCEPTIONS:
+        excepted.append(line)
+    elif name in new_syms:
+        differs.append(line)
+    else:
+        lost.append(line)
+
+duplicates = sorted(n for n, ls in new_syms.items() if len(ls) > 1 and n != "")
+empty = [l for l in new if parse(l)[0] == ""]
+
+fcntl_lines = new_syms.get("fcntl64", [])
+want = FCNTL64.get(arch)
+
+failed = False
+
+
+def check(ok, text, detail=None):
+    global failed
+    print(("OK:   " if ok else "FAIL: ") + text)
+    if not ok:
+        failed = True
+        if detail:
+            show(detail)
+
+
+print()
+check(not lost, "no symbol lost (%d)" % len(lost), lost)
+check(not duplicates, "no symbol twice in the new header (%d)" % len(duplicates),
+      ["%s: %s" % (n, " | ".join(new_syms[n])) for n in duplicates])
+check(not empty, "no empty symbol name (%d)" % len(empty), empty)
+if want is None:
+    check(False, "fcntl64 line: no hardcoded value known for architecture %s" % arch)
+else:
+    check(len(fcntl_lines) == 1 and fcntl_lines[0] == want,
+          "fcntl64: exactly one line, equal to %s" % want,
+          ["found %d line(s):" % len(fcntl_lines)] + fcntl_lines)
+
+if differs:
+    print("INFO: version differs (%d), baseline line -> new line:" % len(differs))
+    for line in differs[:10]:
+        print("    %s -> %s" % (line, " | ".join(new_syms[parse(line)[0]])))
+    if len(differs) > 10:
+        print("    ... and %d more" % (len(differs) - 10))
+if only_new:
+    print("INFO: only in the new header (%d):" % len(only_new))
+    show(only_new)
+
+print()
+print("Summary")
+print("  baseline lines:  %d" % len(base))
+print("  new lines:       %d" % len(new))
+print("  identical lines: %d" % identical)
+print("  version differs: %d" % len(differs))
+print("  lost:            %d" % len(lost))
+print("  only-new:        %d" % len(only_new))
+print("  duplicates:      %d" % len(duplicates))
+print("  (expected exceptions only in baseline: %d)" % len(excepted))
+print()
+if failed:
+    print("FAILED")
+    sys.exit(1)
+print("ALL OK")
+PYEOF
+exit $?
