@@ -1,0 +1,680 @@
+#!/usr/bin/env python3
+"""Build a header that forces selected symbols to older GLIBC versions.
+
+Python port of buildlist.sh: same files, byte-identical contents.  Only the
+collection step calls external tools (readelf, objdump); every later stage of
+the shell pipeline is reproduced in pure Python under LC_ALL=C semantics.
+
+All files are written into the current directory.  The architecture is taken
+from the machine type; set BUILDLIST_ARCH to override it (for testing).
+
+All text is handled as latin-1 so every byte round-trips unchanged and string
+comparison equals the bytewise comparison of `sort` under LC_ALL=C.
+"""
+
+import bisect
+import functools
+import os
+import platform
+import re
+import subprocess
+import sys
+
+ENC = "latin-1"
+
+CONFIGS = {
+    "i686": dict(
+        host="i386-linux-gnu",
+        wildcard_lib=False,
+        max_minor=3,
+        header_file="apsymbols.h.i686",
+        # Unverified value, as requested by the owner (see buildlist.sh).
+        fcntl64_asm='__asm__(".symver fcntl64,fcntl@GLIBC_2.2.5");',
+    ),
+    "x86_64": dict(
+        host="x86_64-linux-gnu",
+        wildcard_lib=True,
+        max_minor=17,
+        header_file="apsymbols.h.x86_64",
+        fcntl64_asm='__asm__(".symver fcntl64,fcntl@GLIBC_2.2.5");',
+    ),
+    "aarch64": dict(
+        host="aarch64-linux-gnu",
+        wildcard_lib=True,
+        max_minor=17,
+        header_file="apsymbols.h.aarch64",
+        fcntl64_asm='__asm__(".symver fcntl64,fcntl@GLIBC_2.17");',
+    ),
+}
+
+SYMS_FILE = "syms"
+ALL_SYMBOLS_FILE = "allsym"
+NEW_SYMBOLS_FILE = "glibc2.4.syms"
+SUPERSEDED_SYMBOLS_FILE = "syms-to-header"
+MERGED_SYMBOLS_FILE = "output"
+FILTERED_SYMBOLS_FILE = "output2"
+SYMS_LOG_FILE = "syms.log"
+
+HEADER_TEXT = r'''/* apbuild embedded metadata */
+#define APBUILD_NOTE_METADATA(s)   __asm__(".section .metadata, \"MS\", @note, 1\n\t.string \"" s "\"\n\t.previous\n\t")
+
+#ifdef APBUILD_VERSION
+APBUILD_NOTE_METADATA("apbuild.version=" APBUILD_VERSION);
+#endif
+
+/* apbuild generated symbol exclusion list */
+'''
+
+
+# ---------------------------------------------------------------------------
+# File helpers
+# ---------------------------------------------------------------------------
+
+def read_lines(path):
+    """Lines of a file without line terminators (like a `read` loop sees them)."""
+    try:
+        with open(path, encoding=ENC, newline="") as f:
+            text = f.read()
+    except FileNotFoundError:
+        # The shell tools fail with a message and produce no output; only
+        # happens when no library was found (e.g. i686 without i386 libs).
+        return []
+    return split_lines(text)
+
+
+def split_lines(text):
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return lines
+
+
+def write_lines(path, lines, mode="w"):
+    with open(path, mode, encoding=ENC, newline="") as f:
+        for line in lines:
+            f.write(line)
+            f.write("\n")
+
+
+def remove_if_present(path):
+    if os.path.exists(path):
+        os.remove(path)
+
+
+# ---------------------------------------------------------------------------
+# Emulation of the small tools used by the pipeline
+# ---------------------------------------------------------------------------
+
+_FIELD_RE = re.compile(r"[^ \t\n]+")
+
+
+def awk_fields(line):
+    """awk default field splitting: runs of blanks, leading/trailing ignored."""
+    return _FIELD_RE.findall(line)
+
+
+def awk_field(fields, n):
+    """$n (1-based); empty string when the field does not exist."""
+    return fields[n - 1] if n <= len(fields) else ""
+
+
+_NUMERIC_RE = re.compile(
+    r"^[ \t\n]*[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?[ \t\n]*$")
+
+
+def awk_compare(value, number):
+    """awk comparison of a split() element (strnum) with a number given by -v.
+
+    value is None for an uninitialised element (numeric 0).  Returns -1/0/1.
+    A value that looks numeric is compared as a number, anything else as a
+    string against the number's text.
+    """
+    if value is None:
+        a, b = 0.0, float(number)
+    elif _NUMERIC_RE.match(value):
+        a, b = float(value), float(number)
+    else:
+        a, b = value, str(number)
+    return (a > b) - (a < b)
+
+
+def awk_version_minor(field):
+    """Ver[2] of split(field, Ver, ".") or None if there is no such element."""
+    parts = field.split(".") if field != "" else []
+    return parts[1] if len(parts) >= 2 else None
+
+
+def read_vars(line, count):
+    """bash `read -r a b ...` with the default IFS: returns count strings."""
+    rest = line.lstrip(" \t\n")
+    result = []
+    for _ in range(count - 1):
+        m = re.match(r"[^ \t\n]*", rest)
+        result.append(m.group(0))
+        rest = rest[m.end():].lstrip(" \t\n")
+    result.append(rest.rstrip(" \t\n"))
+    return result
+
+
+def column_t(lines):
+    """util-linux `column -t`: blank-separated columns padded to widest + 2.
+
+    Empty (or blank) lines are dropped.  Every cell except those of the last
+    column is padded; shorter rows are padded with empty cells.
+    """
+    rows = [re.findall(r"[^ \t]+", line) for line in lines]
+    rows = [row for row in rows if row]
+    widths = []
+    for row in rows:
+        for i, cell in enumerate(row):
+            if i == len(widths):
+                widths.append(len(cell))
+            elif len(cell) > widths[i]:
+                widths[i] = len(cell)
+    out = []
+    last = len(widths) - 1
+    for row in rows:
+        # Rows with fewer cells get empty (padded) cells up to the last column.
+        row = row + [""] * (len(widths) - len(row))
+        out.append("".join(
+            cell if i == last else cell.ljust(widths[i] + 2)
+            for i, cell in enumerate(row)))
+    return out
+
+
+def uniq(lines):
+    out = []
+    for line in lines:
+        if not out or out[-1] != line:
+            out.append(line)
+    return out
+
+
+def _skip_field(line):
+    """Offset after the first blank-separated field (blanks, then non-blanks)."""
+    i, n = 0, len(line)
+    while i < n and line[i] in " \t":
+        i += 1
+    while i < n and line[i] not in " \t":
+        i += 1
+    return i
+
+
+def uniq_skip_first_field(lines):
+    """uniq -f1: lines are equal when everything after field 1 is equal."""
+    out = []
+    prev = None
+    for line in lines:
+        rest = line[_skip_field(line):]
+        if prev is None or rest != prev:
+            out.append(line)
+        prev = rest
+    return out
+
+
+def sort_k2(lines):
+    """sort -k2: key = text after the first field, then whole-line last resort."""
+    return sorted(lines, key=lambda line: (line[_skip_field(line):], line))
+
+
+def sort_plain(lines):
+    """sort (and sort -k2,1: the key is empty, so only the last resort counts)."""
+    return sorted(lines)
+
+
+# GNU filevercmp (gnulib), as used by `sort -V`.
+
+def _isdigit(c):
+    return "0" <= c <= "9"
+
+
+def _isalpha(c):
+    return "a" <= c <= "z" or "A" <= c <= "Z"
+
+
+def _order(s, pos):
+    if pos >= len(s):
+        return 0
+    c = s[pos]
+    if _isdigit(c):
+        return 0
+    if _isalpha(c):
+        return ord(c)
+    if c == "~":
+        return -1
+    return ord(c) + 256
+
+
+def _verrevcmp(s1, s2):
+    p1 = p2 = 0
+    n1, n2 = len(s1), len(s2)
+    while p1 < n1 or p2 < n2:
+        first_diff = 0
+        while (p1 < n1 and not _isdigit(s1[p1])) or (p2 < n2 and not _isdigit(s2[p2])):
+            c1 = _order(s1, p1)
+            c2 = _order(s2, p2)
+            if c1 != c2:
+                return c1 - c2
+            p1 += 1
+            p2 += 1
+        while p1 < n1 and s1[p1] == "0":
+            p1 += 1
+        while p2 < n2 and s2[p2] == "0":
+            p2 += 1
+        while p1 < n1 and _isdigit(s1[p1]) and p2 < n2 and _isdigit(s2[p2]):
+            if not first_diff:
+                first_diff = ord(s1[p1]) - ord(s2[p2])
+            p1 += 1
+            p2 += 1
+        if p1 < n1 and _isdigit(s1[p1]):
+            return 1
+        if p2 < n2 and _isdigit(s2[p2]):
+            return -1
+        if first_diff:
+            return first_diff
+    return 0
+
+
+def _file_prefixlen(s):
+    """Length of s without a suffix of the form (\\.[A-Za-z~][A-Za-z0-9~]*)*."""
+    n = len(s)
+    prefixlen = 0
+    i = 0
+    while i != n:
+        i += 1
+        prefixlen = i
+        while i + 1 < n and s[i] == "." and (_isalpha(s[i + 1]) or s[i + 1] == "~"):
+            i += 2
+            while i < n and (_isalpha(s[i]) or _isdigit(s[i]) or s[i] == "~"):
+                i += 1
+    return prefixlen
+
+
+def filevercmp(a, b):
+    if a == "":
+        return -(b != "")
+    if b == "":
+        return 1
+    if a[0] == ".":
+        if b[0] != ".":
+            return -1
+        a_dot, b_dot = len(a) == 1, len(b) == 1
+        if a_dot or b_dot:
+            return -(not b_dot) if a_dot else 1
+        a_dotdot = a[1] == "." and len(a) == 2
+        b_dotdot = b[1] == "." and len(b) == 2
+        if a_dotdot or b_dotdot:
+            return -(not b_dotdot) if a_dotdot else 1
+    elif b[0] == ".":
+        return 1
+    ap = _file_prefixlen(a)
+    bp = _file_prefixlen(b)
+    one_pass_only = ap == len(a) and bp == len(b)
+    result = _verrevcmp(a[:ap], b[:bp])
+    if result or one_pass_only:
+        return result
+    return _verrevcmp(a, b)
+
+
+def _sort_v_compare(a, b):
+    # filevercmp, then the last-resort bytewise comparison of whole lines.
+    return filevercmp(a, b) or (a > b) - (a < b)
+
+
+_sort_v_key = functools.cmp_to_key(_sort_v_compare)
+
+
+def sort_v(lines):
+    """sort -V"""
+    return sorted(lines, key=_sort_v_key)
+
+
+@functools.lru_cache(maxsize=None)
+def version_leq(left, right):
+    """Mirror of the shell version_leq: printf '%s\\n%s\\n' | sort -V | head -n 1."""
+    return sort_v([left, right])[0] == left
+
+
+# grep with a basic regular expression, searching a set of lines.
+
+_BRE_PLAIN_RE = re.compile(r"[A-Za-z0-9_@:,;=%/<>!&~# -]*\Z")
+
+
+def _bre_to_python(pattern):
+    out = []
+    last = len(pattern) - 1
+    for i, c in enumerate(pattern):
+        if c == ".":
+            out.append(".")
+        elif c == "*":
+            out.append("\\*" if i == 0 else "*")
+        elif c == "^":
+            out.append("^" if i == 0 else "\\^")
+        elif c == "$":
+            out.append("$" if i == last else "\\$")
+        elif c in "\\[":
+            raise NotImplementedError("BRE feature not supported: %r" % pattern)
+        else:
+            out.append(re.escape(c))
+    return "".join(out)
+
+
+class LineSet:
+    """A list of lines that can be searched with grep semantics.
+
+    matching(pattern) returns the indexes of the lines containing a match of
+    the basic regular expression, in file order, each line once.
+    """
+
+    def __init__(self, lines):
+        self.lines = list(lines)
+        self.text = "".join(line + "\n" for line in self.lines)
+        self.starts = []
+        pos = 0
+        for line in self.lines:
+            self.starts.append(pos)
+            pos += len(line) + 1
+
+    def matching(self, pattern):
+        if pattern == "":
+            return list(range(len(self.lines)))
+        found = []
+        count = len(self.lines)
+        if _BRE_PLAIN_RE.match(pattern):
+            # Plain substring: jump from hit to hit, one hit per line.
+            pos = self.text.find(pattern)
+            while pos != -1:
+                idx = bisect.bisect_right(self.starts, pos) - 1
+                found.append(idx)
+                if idx + 1 >= count:
+                    break
+                pos = self.text.find(pattern, self.starts[idx + 1])
+            return found
+        rx = re.compile(_bre_to_python(pattern), re.MULTILINE)
+        last = -1
+        for m in rx.finditer(self.text):
+            idx = bisect.bisect_right(self.starts, m.start()) - 1
+            if idx != last and idx < count:
+                found.append(idx)
+                last = idx
+        return found
+
+    def grep(self, pattern):
+        return [self.lines[i] for i in self.matching(pattern)]
+
+    def contains(self, pattern):
+        return bool(self.matching(pattern))
+
+
+# ---------------------------------------------------------------------------
+# Pipeline stages (named like the shell functions)
+# ---------------------------------------------------------------------------
+
+def bash_glob(pattern_dir):
+    """bash `dir/*` under LC_ALL=C: sorted, no hidden files, literal if empty."""
+    try:
+        names = os.listdir(pattern_dir)
+    except OSError:
+        names = []
+    names = sorted((n for n in names if not n.startswith(".")), key=os.fsencode)
+    if not names:
+        return [pattern_dir + "/*"]
+    return [pattern_dir + "/" + n for n in names]
+
+
+def collect_symbols(scan_paths):
+    for library_path in scan_paths:
+        print("Processing " + library_path)
+        sys.stdout.flush()
+
+        if not os.path.isfile(library_path):
+            print("Skipped " + library_path)
+            continue
+
+        # readelf -s --wide FILE >>syms
+        readelf = subprocess.run(["readelf", "-s", "--wide", library_path],
+                                 stdout=subprocess.PIPE)
+        with open(SYMS_FILE, "ab") as f:
+            f.write(readelf.stdout)
+
+        # objdump -T FILE | grep GLIBC_ | sed ... | grep -v PRIVATE | column -t
+        objdump = subprocess.run(["objdump", "-T", library_path],
+                                 stdout=subprocess.PIPE)
+        compact = []
+        for line in split_lines(objdump.stdout.decode(ENC)):
+            if "GLIBC_" not in line:
+                continue
+            # sed 's/\(.*\)GLIBC_//; s/)//'
+            line = line[line.rindex("GLIBC_") + len("GLIBC_"):]
+            line = line.replace(")", "", 1)
+            if "PRIVATE" in line:
+                continue
+            compact.append(line)
+        write_lines(ALL_SYMBOLS_FILE, column_t(compact), "a")
+
+
+def extract_newer_symbols(max_minor):
+    # grep @GLIBC_ syms | awk '{print $8}' | sed ... | awk (> max_minor) | column -t
+    pairs = []
+    for line in read_lines(SYMS_FILE):
+        if "@GLIBC_" not in line:
+            continue
+        field = awk_field(awk_fields(line), 8)
+        # sed 's/@\+/ /; /GLIBC_P/d; s/GLIBC_//'
+        field = re.sub("@+", " ", field, count=1)
+        if "GLIBC_P" in field:
+            continue
+        field = field.replace("GLIBC_", "", 1)
+        fields = awk_fields(field)
+        first, second = awk_field(fields, 1), awk_field(fields, 2)
+        if awk_compare(awk_version_minor(second), max_minor) > 0:
+            pairs.append(first + " " + second)
+    write_lines(NEW_SYMBOLS_FILE, column_t(pairs))
+
+
+def new_symbol_names():
+    # awk '{print $1}' glibc2.4.syms | while read -r symbol_name
+    return [read_vars(awk_field(awk_fields(line), 1), 1)[0]
+            for line in read_lines(NEW_SYMBOLS_FILE)]
+
+
+def collect_superseded_symbols():
+    allsym = LineSet(read_lines(ALL_SYMBOLS_FILE))
+    out = []
+    for symbol_name in new_symbol_names():
+        out.extend(allsym.grep(symbol_name))
+    # sed '/2\.4/d'
+    write_lines(SUPERSEDED_SYMBOLS_FILE, [l for l in out if "2.4" not in l])
+
+
+def build_filtered_symbol_list(max_minor):
+    superseded = read_lines(SUPERSEDED_SYMBOLS_FILE)
+    swapped = []
+    for line in superseded:
+        f = awk_fields(line)
+        swapped.append(awk_field(f, 2) + "  " + awk_field(f, 1))
+    merged = uniq(sort_v(swapped))
+    merged += uniq(sort_v(read_lines(NEW_SYMBOLS_FILE)))
+    write_lines(MERGED_SYMBOLS_FILE, merged)
+
+    lines = uniq(sort_plain(read_lines(MERGED_SYMBOLS_FILE)))
+    swapped = []
+    for line in lines:
+        f = awk_fields(line)
+        swapped.append(awk_field(f, 2) + "   " + awk_field(f, 1))
+    lines = sort_plain(swapped)                       # sort -k2,1
+    kept = []
+    for line in lines:
+        f = awk_fields(line)
+        if awk_compare(awk_version_minor(awk_field(f, 1)), max_minor) <= 0:
+            kept.append(awk_field(f, 1) + "  " + awk_field(f, 2))
+    lines = sort_k2(column_t(kept))
+    write_lines(FILTERED_SYMBOLS_FILE, uniq_skip_first_field(lines))
+
+
+def append_brand_new_symbols():
+    # The file grows while the loop runs, so later greps see earlier appends.
+    base = LineSet(read_lines(FILTERED_SYMBOLS_FILE))
+    appended = []
+    for symbol_name in new_symbol_names():
+        if base.contains(symbol_name) or LineSet(appended).contains(symbol_name):
+            continue
+        appended.append("DONT_USE_THIS_SYMBOL  " + symbol_name)
+    write_lines(FILTERED_SYMBOLS_FILE, appended, "a")
+
+
+def write_full_symbol_log(max_minor, fcntl64_asm):
+    selected_versions = {}
+    rejected_reasons = {}
+    log = []
+
+    def log_symbol_decision(status, symbol_name, reason):
+        log.append("%s: %s | %s" % (status, symbol_name, reason))
+
+    for line in read_lines(FILTERED_SYMBOLS_FILE):
+        entry_version, symbol_name = read_vars(line, 2)
+        if symbol_name == "":
+            continue
+        if entry_version == "DONT_USE_THIS_SYMBOL":
+            rejected_reasons[symbol_name] = (
+                "no acceptable GLIBC version <= 2.%d found" % max_minor)
+            continue
+        selected_versions[symbol_name] = entry_version
+
+    rejected_reasons["dl_iterate_phdr"] = "weak symbol excluded from generated output"
+
+    limit = "2.%d" % max_minor
+    # while read -r line_number entry_version symbol_name < <(nl -ba allsym)
+    for number, line in enumerate(read_lines(ALL_SYMBOLS_FILE), 1):
+        line_number, entry_version, symbol_name = read_vars(
+            "%6d\t%s" % (number, line), 3)
+
+        if symbol_name == "":
+            log_symbol_decision("REJECTED", "allsym:%s (no symbol name)" % line_number,
+                                "line has no symbol name")
+            continue
+
+        log_target = "allsym:%s %s@GLIBC_%s" % (line_number, symbol_name, entry_version)
+
+        if symbol_name == "fcntl64":
+            log_symbol_decision("REJECTED", log_target,
+                                "replaced by hardcoded fcntl64 alias")
+            continue
+
+        if rejected_reasons.get(symbol_name, "") != "":
+            log_symbol_decision("REJECTED", log_target, rejected_reasons[symbol_name])
+            continue
+
+        selected_version = selected_versions.get(symbol_name, "")
+
+        if selected_version != "":
+            if entry_version == selected_version:
+                log_symbol_decision("ACCEPTED", log_target,
+                                    "mapped to GLIBC_" + selected_version)
+            elif version_leq(entry_version, limit):
+                log_symbol_decision("REJECTED", log_target,
+                                    "superseded by preferred GLIBC_" + selected_version)
+            else:
+                log_symbol_decision(
+                    "REJECTED", log_target,
+                    "newer symbol version remapped to GLIBC_" + selected_version)
+            continue
+
+        if version_leq(entry_version, limit):
+            log_symbol_decision(
+                "REJECTED", log_target,
+                "version <= %s and not part of the generated remap set" % limit)
+        else:
+            log_symbol_decision("REJECTED", log_target,
+                                "newer symbol missing an explicit remap decision")
+
+    log_symbol_decision("ACCEPTED", "hardcoded fcntl64 alias", fcntl64_asm)
+    write_lines(SYMS_LOG_FILE, log)
+
+
+def build_asm_list(fcntl64_asm):
+    # column -t filtered | awk '{ print "__asm__(\".symver " $2 "," $2 "@GLIBC_" $1 "\");" }'
+    asm = []
+    for line in column_t(read_lines(FILTERED_SYMBOLS_FILE)):
+        f = awk_fields(line)
+        asm.append('__asm__(".symver %s,%s@GLIBC_%s");'
+                   % (awk_field(f, 2), awk_field(f, 2), awk_field(f, 1)))
+
+    # Replace the first fcntl64 line by the hardcoded alias, drop further ones,
+    # append the alias if there was none.
+    prefix = '__asm__(".symver fcntl64,'
+    merged = []
+    done = False
+    for line in asm:
+        if line.startswith(prefix):
+            if not done:
+                merged.append(fcntl64_asm)
+                done = True
+            continue
+        merged.append(line)
+    if not done:
+        merged.append(fcntl64_asm)
+    write_lines(MERGED_SYMBOLS_FILE, merged)
+
+    # sed 's/__asm__("\.symver dl_iterate_phdr.*//'
+    rx = re.compile(r'__asm__\("\.symver dl_iterate_phdr.*')
+    write_lines(FILTERED_SYMBOLS_FILE,
+                [rx.sub("", line, count=1) for line in merged])
+
+
+def write_header(header_file):
+    with open(header_file, "w", encoding=ENC, newline="") as f:
+        f.write(HEADER_TEXT)
+    write_lines(header_file, read_lines(FILTERED_SYMBOLS_FILE), "a")
+    os.remove(FILTERED_SYMBOLS_FILE)
+
+
+def assert_fcntl64_symbol(header_file, fcntl64_asm):
+    # The header must contain exactly one fcntl64 line: the hardcoded alias.
+    matching = [l for l in read_lines(header_file) if "symver fcntl64," in l]
+    count = len(matching)
+    line = "\n".join(matching).rstrip("\n")   # $(...) strips trailing newlines
+
+    if count != 1 or line != fcntl64_asm:
+        sys.stderr.write(
+            "Test failed: %s must contain exactly one fcntl64 line equal to: %s\n"
+            % (header_file, fcntl64_asm))
+        sys.exit(1)
+
+
+def main():
+    os.environ["LC_ALL"] = "C"
+
+    arch = os.environ.get("BUILDLIST_ARCH") or platform.machine()
+    config = CONFIGS.get(arch)
+    if config is None:
+        sys.stderr.write("Unsupported architecture: %s (supported: i686, x86_64, aarch64)\n"
+                         % arch)
+        sys.exit(1)
+
+    host = config["host"]
+    scan_paths = []
+    if config["wildcard_lib"]:
+        scan_paths += bash_glob("/lib")
+    scan_paths += bash_glob("/lib/" + host)
+    max_minor = config["max_minor"]
+    header_file = config["header_file"]
+    fcntl64_asm = config["fcntl64_asm"]
+
+    remove_if_present(SYMS_FILE)
+    remove_if_present(ALL_SYMBOLS_FILE)
+    remove_if_present(SYMS_LOG_FILE)
+
+    collect_symbols(scan_paths)
+    extract_newer_symbols(max_minor)
+    collect_superseded_symbols()
+    build_filtered_symbol_list(max_minor)
+    append_brand_new_symbols()
+    write_full_symbol_log(max_minor, fcntl64_asm)
+    build_asm_list(fcntl64_asm)
+    write_header(header_file)
+    assert_fcntl64_symbol(header_file, fcntl64_asm)
+
+
+if __name__ == "__main__":
+    main()
