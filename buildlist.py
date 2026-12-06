@@ -23,24 +23,14 @@ import sys
 ENC = "latin-1"
 
 CONFIGS = {
-    "i686": dict(
-        host="i386-linux-gnu",
-        wildcard_lib=False,
-        max_minor=3,
-        header_file="apsymbols.h.i686",
-        # Unverified value, as requested by the owner (see buildlist.sh).
-        fcntl64_asm='__asm__(".symver fcntl64,fcntl@GLIBC_2.2.5");',
-    ),
     "x86_64": dict(
         host="x86_64-linux-gnu",
-        wildcard_lib=True,
         max_minor=17,
         header_file="apsymbols.h.x86_64",
         fcntl64_asm='__asm__(".symver fcntl64,fcntl@GLIBC_2.2.5");',
     ),
     "aarch64": dict(
         host="aarch64-linux-gnu",
-        wildcard_lib=True,
         max_minor=17,
         header_file="apsymbols.h.aarch64",
         fcntl64_asm='__asm__(".symver fcntl64,fcntl@GLIBC_2.17");',
@@ -77,7 +67,7 @@ def read_lines(path):
             text = f.read()
     except FileNotFoundError:
         # The shell tools fail with a message and produce no output; only
-        # happens when no library was found (e.g. i686 without i386 libs).
+        # happens when no library was found.
         return []
     return split_lines(text)
 
@@ -648,15 +638,12 @@ def main():
     arch = os.environ.get("BUILDLIST_ARCH") or platform.machine()
     config = CONFIGS.get(arch)
     if config is None:
-        sys.stderr.write("Unsupported architecture: %s (supported: i686, x86_64, aarch64)\n"
+        sys.stderr.write("Unsupported architecture: %s (supported: x86_64, aarch64)\n"
                          % arch)
         sys.exit(1)
 
     host = config["host"]
-    scan_paths = []
-    if config["wildcard_lib"]:
-        scan_paths += bash_glob("/lib")
-    scan_paths += bash_glob("/lib/" + host)
+    scan_paths = bash_glob("/lib") + bash_glob("/lib/" + host)
     max_minor = config["max_minor"]
     header_file = config["header_file"]
     fcntl64_asm = config["fcntl64_asm"]

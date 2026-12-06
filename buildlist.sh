@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # Build a header that forces selected symbols to older GLIBC versions.
-# One script for i686, x86_64 and aarch64 (replaces buildlist.<arch>).
+# One script for x86_64 and aarch64 (replaces buildlist.<arch>).
 #
 # YOU MUST RUN THIS SCRIPT ON A SYSTEM WITH THE LATEST GLIBC AVAILABLE.
 # The generated list blacklists symbols newer than GLIBC 2.<max_minor>.
@@ -18,37 +18,27 @@ export LC_ALL=C
 arch="${BUILDLIST_ARCH:-$(uname -m)}"
 
 # Per-architecture configuration.
-# "Processing"/"Skipped" lines are printed for all architectures (the original
-# i686 script was quiet; printing them there too is harmless and simpler).
+# "Processing"/"Skipped" lines are printed for all architectures.
 case "$arch" in
-    i686)
-        host="i386-linux-gnu"
-        scan_paths=(/lib/"$host"/*)
-        max_minor=3
-        header_file="apsymbols.h.i686"
-        # NOTE: this value for i686 is as requested by the owner and is
-        # unverified: the i386 glibc has fcntl@GLIBC_2.0, not 2.2.5.
-        fcntl64_asm='__asm__(".symver fcntl64,fcntl@GLIBC_2.2.5");'
-        ;;
     x86_64)
         host="x86_64-linux-gnu"
-        scan_paths=(/lib/* /lib/"$host"/*)
         max_minor=17
         header_file="apsymbols.h.x86_64"
         fcntl64_asm='__asm__(".symver fcntl64,fcntl@GLIBC_2.2.5");'
         ;;
     aarch64)
         host="aarch64-linux-gnu"
-        scan_paths=(/lib/* /lib/"$host"/*)
         max_minor=17
         header_file="apsymbols.h.aarch64"
         fcntl64_asm='__asm__(".symver fcntl64,fcntl@GLIBC_2.17");'
         ;;
     *)
-        echo "Unsupported architecture: $arch (supported: i686, x86_64, aarch64)" >&2
+        echo "Unsupported architecture: $arch (supported: x86_64, aarch64)" >&2
         exit 1
         ;;
 esac
+
+scan_paths=(/lib/* /lib/"$host"/*)
 
 syms_file="syms"
 all_symbols_file="allsym"
