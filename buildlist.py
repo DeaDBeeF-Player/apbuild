@@ -79,10 +79,34 @@ def split_lines(text):
     return lines
 
 
+def grep_lines(path, needle):
+    """The lines of a file containing the plain text needle (grep -F).
+
+    The file can be large (syms is ~100 MB) and few lines match, so search the
+    raw bytes and only decode the matching lines.
+    """
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except FileNotFoundError:
+        return []
+    needle = needle.encode(ENC)
+    found = []
+    pos = data.find(needle)
+    while pos != -1:
+        start = data.rfind(b"\n", 0, pos) + 1
+        end = data.find(b"\n", pos)
+        if end == -1:
+            end = len(data)
+        found.append(data[start:end].decode(ENC))
+        pos = data.find(needle, end + 1)
+    return found
+
+
 def write_lines(path, lines, mode="w"):
     with open(path, mode, encoding=ENC, newline="") as f:
-        for line in lines:
-            f.write(line)
+        if lines:
+            f.write("\n".join(lines))
             f.write("\n")
 
 
@@ -134,16 +158,17 @@ def awk_version_minor(field):
     return parts[1] if len(parts) >= 2 else None
 
 
+@functools.lru_cache(maxsize=None)
+def _read_vars_re(count):
+    # Blanks, then count-1 words each followed by blanks, then the rest
+    # without its trailing blanks.
+    return re.compile("[ \t\n]*" + "([^ \t\n]*)[ \t\n]*" * (count - 1)
+                      + "(.*?)[ \t\n]*\\Z", re.DOTALL)
+
+
 def read_vars(line, count):
     """bash `read -r a b ...` with the default IFS: returns count strings."""
-    rest = line.lstrip(" \t\n")
-    result = []
-    for _ in range(count - 1):
-        m = re.match(r"[^ \t\n]*", rest)
-        result.append(m.group(0))
-        rest = rest[m.end():].lstrip(" \t\n")
-    result.append(rest.rstrip(" \t\n"))
-    return result
+    return list(_read_vars_re(count).match(line).groups())
 
 
 def column_t(lines):
@@ -222,12 +247,15 @@ def _isalpha(c):
     return "a" <= c <= "z" or "A" <= c <= "Z"
 
 
-def _order(s, pos):
-    if pos >= len(s):
-        return 0
-    c = s[pos]
-    if _isdigit(c):
-        return 0
+# gnulib's verrevcmp compares two strings piece by piece: a run of non-digits
+# (character by character with the weights below; a digit or the end of the
+# string weighs 0), then a run of digits (as numbers: leading zeros ignored,
+# more digits is greater).  Here the same order is a sort key: a tuple of
+# (non-digit weights ending in 0, (digit count, digits)) pieces.  Comparing
+# two such tuples gives the verrevcmp result, so the key is computed once per
+# string instead of walking both strings on every comparison.
+
+def _char_weight(c):
     if _isalpha(c):
         return ord(c)
     if c == "~":
@@ -235,34 +263,24 @@ def _order(s, pos):
     return ord(c) + 256
 
 
-def _verrevcmp(s1, s2):
-    p1 = p2 = 0
-    n1, n2 = len(s1), len(s2)
-    while p1 < n1 or p2 < n2:
-        first_diff = 0
-        while (p1 < n1 and not _isdigit(s1[p1])) or (p2 < n2 and not _isdigit(s2[p2])):
-            c1 = _order(s1, p1)
-            c2 = _order(s2, p2)
-            if c1 != c2:
-                return c1 - c2
-            p1 += 1
-            p2 += 1
-        while p1 < n1 and s1[p1] == "0":
-            p1 += 1
-        while p2 < n2 and s2[p2] == "0":
-            p2 += 1
-        while p1 < n1 and _isdigit(s1[p1]) and p2 < n2 and _isdigit(s2[p2]):
-            if not first_diff:
-                first_diff = ord(s1[p1]) - ord(s2[p2])
-            p1 += 1
-            p2 += 1
-        if p1 < n1 and _isdigit(s1[p1]):
-            return 1
-        if p2 < n2 and _isdigit(s2[p2]):
-            return -1
-        if first_diff:
-            return first_diff
-    return 0
+_WEIGHT = {chr(i): _char_weight(chr(i)) for i in range(256) if not _isdigit(chr(i))}
+_PIECE_RE = re.compile("([^0-9]*)([0-9]*)")
+_NO_PIECE = ((0,), (0, ""))     # what verrevcmp sees past the end of a string
+
+
+def _verrevcmp_key(s):
+    pieces = []
+    for letters, digits in _PIECE_RE.findall(s):
+        digits = digits.lstrip("0")
+        pieces.append((tuple(map(_WEIGHT.__getitem__, letters)) + (0,),
+                       (len(digits), digits)))
+    # Missing trailing pieces count as empty ones.  Only the first piece can
+    # be empty in the middle of a string, so ending every key with one empty
+    # piece makes a shorter key compare against the longer one correctly.
+    while len(pieces) > 1 and pieces[-1] == _NO_PIECE:
+        pieces.pop()
+    pieces.append(_NO_PIECE)
+    return tuple(pieces)
 
 
 def _file_prefixlen(s):
@@ -280,38 +298,27 @@ def _file_prefixlen(s):
     return prefixlen
 
 
-def filevercmp(a, b):
-    if a == "":
-        return -(b != "")
-    if b == "":
-        return 1
-    if a[0] == ".":
-        if b[0] != ".":
-            return -1
-        a_dot, b_dot = len(a) == 1, len(b) == 1
-        if a_dot or b_dot:
-            return -(not b_dot) if a_dot else 1
-        a_dotdot = a[1] == "." and len(a) == 2
-        b_dotdot = b[1] == "." and len(b) == 2
-        if a_dotdot or b_dotdot:
-            return -(not b_dotdot) if a_dotdot else 1
-    elif b[0] == ".":
-        return 1
-    ap = _file_prefixlen(a)
-    bp = _file_prefixlen(b)
-    one_pass_only = ap == len(a) and bp == len(b)
-    result = _verrevcmp(a[:ap], b[:bp])
-    if result or one_pass_only:
-        return result
-    return _verrevcmp(a, b)
+@functools.lru_cache(maxsize=None)
+def _sort_v_key(line):
+    """Sort key of one line: filevercmp, then the bytewise last resort.
 
-
-def _sort_v_compare(a, b):
-    # filevercmp, then the last-resort bytewise comparison of whole lines.
-    return filevercmp(a, b) or (a > b) - (a < b)
-
-
-_sort_v_key = functools.cmp_to_key(_sort_v_compare)
+    filevercmp puts "" first, then ".", then "..", then other names starting
+    with a dot, then everything else.  Within the last two classes it compares
+    the names without their file suffix (.tar.gz, ...) and, when those are
+    equal, the whole names.
+    """
+    if line == "":
+        rank = 0
+    elif line == ".":
+        rank = 1
+    elif line == "..":
+        rank = 2
+    elif line[0] == ".":
+        rank = 3
+    else:
+        rank = 4
+    prefix = line[:_file_prefixlen(line)]
+    return (rank, _verrevcmp_key(prefix), _verrevcmp_key(line), line)
 
 
 def sort_v(lines):
@@ -392,7 +399,14 @@ class LineSet:
     def grep(self, pattern):
         return [self.lines[i] for i in self.matching(pattern)]
 
+    def append(self, line):
+        self.starts.append(len(self.text))
+        self.lines.append(line)
+        self.text += line + "\n"
+
     def contains(self, pattern):
+        if pattern != "" and _BRE_PLAIN_RE.match(pattern):
+            return pattern in self.text
         return bool(self.matching(pattern))
 
 
@@ -446,9 +460,7 @@ def collect_symbols(scan_paths):
 def extract_newer_symbols(max_minor):
     # grep @GLIBC_ syms | awk '{print $8}' | sed ... | awk (> max_minor) | column -t
     pairs = []
-    for line in read_lines(SYMS_FILE):
-        if "@GLIBC_" not in line:
-            continue
+    for line in grep_lines(SYMS_FILE, "@GLIBC_"):
         field = awk_field(awk_fields(line), 8)
         # sed 's/@\+/ /; /GLIBC_P/d; s/GLIBC_//'
         field = re.sub("@+", " ", field, count=1)
@@ -470,24 +482,29 @@ def new_symbol_names():
 
 def collect_superseded_symbols():
     allsym = LineSet(read_lines(ALL_SYMBOLS_FILE))
+    found = {}      # symbol name -> its matching lines, as the sed leaves them
     out = []
     for symbol_name in new_symbol_names():
-        out.extend(allsym.grep(symbol_name))
-    # sed '/2\.4/d'
-    write_lines(SUPERSEDED_SYMBOLS_FILE, [l for l in out if "2.4" not in l])
+        if symbol_name not in found:
+            # sed '/2\.4/d'
+            found[symbol_name] = [l for l in allsym.grep(symbol_name)
+                                  if "2.4" not in l]
+        out.extend(found[symbol_name])
+    write_lines(SUPERSEDED_SYMBOLS_FILE, out)
 
 
 def build_filtered_symbol_list(max_minor):
-    superseded = read_lines(SUPERSEDED_SYMBOLS_FILE)
-    swapped = []
-    for line in superseded:
+    # Every `sort | uniq` below is a sort of the distinct lines: the file has
+    # far more lines than distinct ones, so deduplicate first.
+    swapped = set()
+    for line in set(read_lines(SUPERSEDED_SYMBOLS_FILE)):
         f = awk_fields(line)
-        swapped.append(awk_field(f, 2) + "  " + awk_field(f, 1))
-    merged = uniq(sort_v(swapped))
-    merged += uniq(sort_v(read_lines(NEW_SYMBOLS_FILE)))
+        swapped.add(awk_field(f, 2) + "  " + awk_field(f, 1))
+    merged = sort_v(swapped)
+    merged += sort_v(set(read_lines(NEW_SYMBOLS_FILE)))
     write_lines(MERGED_SYMBOLS_FILE, merged)
 
-    lines = uniq(sort_plain(read_lines(MERGED_SYMBOLS_FILE)))
+    lines = sorted(set(merged))     # what the file just written contains
     swapped = []
     for line in lines:
         f = awk_fields(line)
@@ -505,12 +522,12 @@ def build_filtered_symbol_list(max_minor):
 def append_brand_new_symbols():
     # The file grows while the loop runs, so later greps see earlier appends.
     base = LineSet(read_lines(FILTERED_SYMBOLS_FILE))
-    appended = []
+    appended = LineSet([])
     for symbol_name in new_symbol_names():
-        if base.contains(symbol_name) or LineSet(appended).contains(symbol_name):
+        if base.contains(symbol_name) or appended.contains(symbol_name):
             continue
         appended.append("DONT_USE_THIS_SYMBOL  " + symbol_name)
-    write_lines(FILTERED_SYMBOLS_FILE, appended, "a")
+    write_lines(FILTERED_SYMBOLS_FILE, appended.lines, "a")
 
 
 def write_full_symbol_log(max_minor, fcntl64_asm):
