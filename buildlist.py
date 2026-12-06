@@ -29,12 +29,15 @@ Files written into the current directory:
   then the line for the hardcoded fcntl64 alias.
 
 The architecture is taken from the machine type; set BUILDLIST_ARCH to
-override it (for testing).  Text is handled as latin-1 so every byte
-round-trips and string order equals bytewise order.
+override it (for testing).  Runs silently by default (fatal errors still go to
+stderr with a non-zero exit status); pass --verbose / -v to print per-file
+Processing/Skipped progress and objdump stderr.  Text is handled as latin-1 so
+every byte round-trips and string order equals bytewise order.
 
 Requires Python 3.8+ (standard library only) and objdump.
 """
 
+import argparse
 import concurrent.futures
 import os
 import platform
@@ -253,12 +256,12 @@ def replay_stderr(data):
         sys.stderr.buffer.flush()
 
 
-def collect_entries(scan_paths):
+def collect_entries(scan_paths, verbose=False):
     """Run objdump on every file of the scan paths, concurrently.
 
-    Results are consumed strictly in path order, so the Processing/Skipped
-    lines, objdump's stderr text and the entries come out as if the files
-    were processed one after the other.
+    Results are consumed strictly in path order, so the entries (and, when
+    verbose is True, the Processing/Skipped lines and objdump's stderr text)
+    come out as if the files were processed one after the other.
     """
     entries = []
     workers = min(os.cpu_count() or 1, MAX_TOOL_WORKERS)
@@ -266,14 +269,17 @@ def collect_entries(scan_paths):
         jobs = {path: pool.submit(run_objdump, path)
                 for path in scan_paths if os.path.isfile(path)}
         for path in scan_paths:
-            print("Processing " + path)
-            sys.stdout.flush()
+            if verbose:
+                print("Processing " + path)
+                sys.stdout.flush()
             job = jobs.pop(path, None)
             if job is None:
-                print("Skipped " + path)
+                if verbose:
+                    print("Skipped " + path)
                 continue
             out, err = job.result()
-            replay_stderr(err)
+            if verbose:
+                replay_stderr(err)
             entries.extend(parse_objdump(out.decode(ENC)))
     return entries
 
@@ -283,7 +289,20 @@ def write_text(path, text):
         f.write(text)
 
 
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Build a header pinning GLIBC symbols to older versions."
+    )
+    parser.add_argument(
+        "-v", "--verbose",
+        action="store_true",
+        help="print per-file progress and objdump stderr",
+    )
+    return parser.parse_args(argv)
+
+
 def main():
+    args = parse_args()
     arch = os.environ.get("BUILDLIST_ARCH") or platform.machine()
     config = CONFIGS.get(arch)
     if config is None:
@@ -299,7 +318,7 @@ def main():
     header_file = config["header_file"]
     scan_paths = glob_dir("/lib") + glob_dir("/lib/" + config["host"])
 
-    entries = collect_entries(scan_paths)
+    entries = collect_entries(scan_paths, verbose=args.verbose)
     chosen = choose(entries, cutoff)
     header = render_header(chosen, fcntl64_asm)
 
