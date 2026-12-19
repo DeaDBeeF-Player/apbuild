@@ -19,7 +19,8 @@ our $headerTypes = 'h|hpp';
 # Source file types
 our $cTypes = 'c|C';
 our $cxxTypes = 'cpp|cxx|cc|c\+\+';
-our $srcTypes = "$cTypes|$cxxTypes";
+our $objcTypes = 'm|mm';
+our $srcTypes = "$cTypes|$cxxTypes|$objcTypes";
 
 
 ######## Methods ########
